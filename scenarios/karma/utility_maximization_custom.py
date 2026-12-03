@@ -5,6 +5,7 @@ from tqdm import tqdm
 import torch
 import sys
 import numpy as np
+import argparse
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../../')))
 
@@ -15,8 +16,8 @@ from routerl_aec_environment_karma import GeneralBiddingModel
 
 new_machines_after_mutation = 300
 human_learning_episodes = 0
-training_episodes = 200
-testing_episodes = 10
+training_episodes = 44
+testing_episodes = 0
 
 total_episodes = human_learning_episodes + training_episodes + testing_episodes
 
@@ -27,12 +28,22 @@ num_agents = 300
 origins = ["E0"]
 destinations = ["E17.600"]
 
-seed = 9
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--seed", type=int, default=9, help="Random seed")
+args = parser.parse_args()
+
+seed = args.seed
+
 torch.manual_seed(seed)
 np.random.seed(seed)
 
-records_folder = f"training_records_route_choice_300_agents_{seed}_30_days"
-plots_folder = f"plots_route_choice_300_agents_{seed}_30_days"
+#seed = 9
+#torch.manual_seed(seed)
+#np.random.seed(seed)
+
+records_folder = f"/scratch/tmp/psarou_karma_part_c/training_records_utility_300_agents_{seed}"
+plots_folder = f"/scratch/tmp/psarou_karma_part_c/plots_utility_300_agents{seed}"
 
 phases = [1, int(total_episodes)]
 phase_names = ["Mutation and AV learning", "Testing phase"]
@@ -45,7 +56,7 @@ env_params = {
             "behavior": "selfish",
             "observation_type": "previous_agents_avg_tt_per_route",
             "route_0_fee": 0,
-            "travel_time_normalization_value": 100,
+            "travel_time_normalization_value": 16.5,
             "reward_w3": 0,
             "max_allowed_bid": 5,
 
@@ -53,7 +64,7 @@ env_params = {
     },
     "simulator_parameters": {
         "network_name" : "network",
-        "custom_network_folder" : "../../network_analysis/network_base",
+        "custom_network_folder" : "network_analysis/network_base",
         "sumo_type": "sumo",
         "simulation_timesteps": 100,
     },
@@ -61,8 +72,8 @@ env_params = {
         "observations_time_window": 10,
         "save_every": 5,
         "number_of_days": 30,
-        "centrally_defined_price_route_0": 4,
-        "centrally_defined_price_route_1": 3,
+        "centrally_defined_price_route_0": 7,
+        "centrally_defined_price_route_1": 2,
     },
     "plotter_parameters": {
         "phases": phases,
@@ -84,7 +95,7 @@ env_params = {
 
 # ---- Environment initialization ----
 env = TrafficEnvironment(seed=seed, create_agents=True, create_paths=True, karma_pricing=True, **env_params)
-
+env.testing_urgency_function()
 print("Number of total agents is: ", len(env.all_agents), "\n")
 print("Number of human agents is: ", len(env.human_agents), "\n")
 print("Number of machine agents (autonomous vehicles) is: ", len(env.machine_agents), "\n")
@@ -113,10 +124,41 @@ obs_spaces = env._observation_spaces
 some_agent = next(iter(obs_spaces))
 obs_space = obs_spaces[some_agent]
 
+FREE_FLOW_TIMES = np.array([
+    1.6909107271418287,
+    3.132800693054684,
+    5.046186396270061,
+])
+
+def initialize_bid_utility(option, base_costs):
+    # base_costs = -initial_knowledge
+
+    if option[0] >= 7:
+        return 0.1 * base_costs[0]
+
+    elif option[1] >= 2:
+        return 0.1 * base_costs[1]
+
+    else:
+        return 0.1 * base_costs[2]
+
 
 for machine in env.machine_agents:
-    initial_knowledge = [0, 0, 0]
-    machine.utility = GeneralBiddingModel(env.params['agent_parameters']['human_parameters'], initial_knowledge)
+    #initial_knowledge = [0, 0, 0]
+    """initial_knowledge = np.random.normal(
+        loc=[20, 25, 30],
+        scale=2.0,
+        size=3
+    )"""
+    initial_knowledge = FREE_FLOW_TIMES.copy()
+
+    model_params = {
+        **env.params["agent_parameters"]["human_parameters"],
+        "option_prior_fn": initialize_bid_utility,
+    }
+
+    machine.utility = GeneralBiddingModel(model_params, initial_knowledge)
+    machine.utility.bid_exploration = 0.2
 
 
 # TRAINING
@@ -155,6 +197,32 @@ for episode in range(training_episodes):
                     machine.utility.learn(machine.observation, machine.action, machine.reward * machine.urgency, chosen_route=machine.route)
 
             acted_this_day.clear()
+
+for machine in env.machine_agents:
+    machine.utility.bid_exploration = 0.0
+
+
+for episode in range(testing_episodes):
+    env.reset()
+
+    for agent in env.agent_iter():
+        observation, reward, termination, truncation, info = env.last()
+        done = termination or truncation
+
+        machine = next(
+            (m for m in env.machine_agents 
+             if str(m.id) == agent or getattr(m, "name", None) == agent),
+            None
+        )
+
+        if done:
+            action = None
+        else:
+            action = machine.utility.act(observation)
+            machine.action = action
+            machine.observation = observation
+
+        env.step(action)
 
 
 env.plot_results()
