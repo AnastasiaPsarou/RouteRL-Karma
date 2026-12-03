@@ -86,7 +86,7 @@ def parse_args() -> Args:
     # Important: update checkpoint_dir after changing the seed.
     args.checkpoint_dir = (
         f"/scratch/tmp/psarou_karma_part_c/checkpoints_mappo_masked_joint_300_agents_seed_{args.seed}"
-        f"_route_0_4_route_1_3_max_bid_5_dr_pay_as_bid_gae"
+        f"_changing_demand_max_bid_5_dr_pay_as_bid_gae_min_max_prices_one_hot_demand"
     )
 
     return args
@@ -533,8 +533,8 @@ def main():
     destinations = ["E17.600"]
 
     seed = args.seed
-    records_folder = f"/scratch/tmp/psarou_karma_part_c/training_records_mappo_{seed}_route_0_4_route_1_3_max_bid_5_dr_pay_as_bid_gae"
-    plots_folder = f"plots_mappo_{seed}_route_0_4_route_1_3_max_bid_5_dr_pay_as_bid_gae"
+    records_folder = f"/scratch/tmp/psarou_karma_part_c/training_records_mappo_{seed}_changing_demand_max_bid_5_dr_pay_as_bid_gae_min_max_prices_one_hot_demand"
+    plots_folder = f"/scratch/tmp/psarou_karma_part_c/plots_mappo_{seed}_changing_demand_max_bid_5_dr_pay_as_bid_gae_min_max_prices_one_hot_demand"
 
     phases = [1, int(total_episodes)]
     phase_names = ["Training", "Testing"]
@@ -553,7 +553,7 @@ def main():
         },
         "simulator_parameters": {
             "network_name": "network",
-            "custom_network_folder": "../../network_analysis/network_base",
+            "custom_network_folder": "network_analysis/network_base",
             "sumo_type": "sumo",
             "simulation_timesteps": 100,
         },
@@ -692,11 +692,11 @@ def main():
     # -------------------------
     checkpoint_dir = (
         f"/scratch/tmp/psarou_karma_part_c/checkpoints_mappo_masked_joint_300_agents_seed_{seed}"
-        f"_route_0_4_route_1_3_max_bid_5_dr_pay_as_bid_gae"
+        f"_changing_demand_max_bid_5_dr_pay_as_bid_gae_min_max_prices_one_hot_demand"
     )
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    checkpoint_interval = 2  # save every 2 training episodes
+    checkpoint_interval = 10  # save every 2 training episodes
 
     eval_obs_by_agent: Dict[str, np.ndarray] = {}
     eval_masks_by_agent: Dict[str, np.ndarray] = {}
@@ -872,10 +872,6 @@ def main():
                     ep_return[completed_agent] += float(day_reward)
                     pending[completed_agent] = None
 
-                print(
-                    f"[TRAIN EP {ep + 1}] Completed day "
-                    f"{env.completed_day_index}: {len(day_rewards)} rewards"
-                )
                 last_collected_day = env.completed_day_index
                 route_counts[:] = 0
 
