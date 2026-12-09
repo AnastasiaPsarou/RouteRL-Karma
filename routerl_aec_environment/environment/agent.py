@@ -258,8 +258,6 @@ class MachineAgent(BaseAgent):
         self.rewards_coefs = self._get_reward_coefs()
         self.marginal_calculation = False
         self.monetary_pricing = None
-        self.route_0_fee = params[kc.ROUTE_0_FEE]
-        self.route_1_fee = params[kc.ROUTE_1_FEE]
 
         self.w1 = params[kc.REWARD_W1]
         self.w2 = params[kc.REWARD_W2]
@@ -571,24 +569,13 @@ class MachineAgent(BaseAgent):
 
         selected_route = int(agent_info["action"])
 
-        # Use daily monetary route prices when provided
-        if route_prices is not None:
+        # Always use monetary prices provided by the environment
+        if route_prices is None:
+            raise ValueError(
+                "Monetary route prices must be provided by the environment."
+            )
 
-            route_fee = route_prices[selected_route]
-
-        # Otherwise, use fixed monetary route prices
-        else:
-
-            if selected_route == 0:
-                route_fee = self.route_0_fee
-
-            elif selected_route == 1:
-                route_fee = self.route_1_fee
-
-            else:
-                route_fee = 0.0
-
-        return float(route_fee)
+        return float(route_prices[selected_route])
     
     def _compute_routes_length(self, observation):
         agent_info = next((entry for entry in observation if entry["id"] == self.id), None)

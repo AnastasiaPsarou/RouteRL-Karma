@@ -64,6 +64,10 @@ class Keychain:
     SAVE_EVERY = "save_every"
     OBSERVATIONS_TIME_WINDOW = "observations_time_window"
 
+    # Centrally defined route prices
+    CENTRALLY_DEFINED_PRICE_ROUTE_0 = "centrally_defined_price_route_0"
+    CENTRALLY_DEFINED_PRICE_ROUTE_1 = "centrally_defined_price_route_1"
+
     ### Simulator
     NETWORK_NAME = "network_name"
     CUSTOM_NETWORK_FOLDER = "custom_network_folder"
