@@ -283,8 +283,9 @@ class PreviousAgentStartPlusStartTime(Observations):
 
 
 class PreviousAvgTTperRoute(Observations):
-    """Observes the number of agents with the same origin-destination and start time within a threshold
-    and includes the start of the specific agent as well.
+    """
+    Observation function for monetary congestion pricing
+    under fixed or variable traffic demand.
     """
 
     def __init__(
@@ -293,141 +294,300 @@ class PreviousAvgTTperRoute(Observations):
         human_agents_list: List[Any],
         simulation_params: Dict[str, Any],
         agent_params: Dict[str, Any],
-        observations_time_window: int
+        observations_time_window: int,
+        income_normalization_value: float,
+        demand_levels=(200, 250, 300, 350, 400)
     ) -> None:
-        """Initialize the observation function.
 
-        Args:
-            machine_agents_list (List[Any]): List of machine agents.
-            human_agents_list (List[Any]): List of human agents.
-            simulation_params (Dict[str, Any]): Dictionary of simulation parameters.
-            agent_params (Dict[str, Any]): Dictionary of agent parameters.
-        Returns:
-            None
-        """
-
-        super().__init__(machine_agents_list, human_agents_list)
         self.simulation_params = simulation_params
         self.agent_params = agent_params
-        self.observations = self.reset_observation()
-        self.agent_vectors = {}
         self.time_window = observations_time_window
+        self.income_normalization_value = income_normalization_value
+
+        self.num_routes = self.simulation_params[
+            kc.NUMBER_OF_PATHS
+        ]
+
+        # Fixed income normalization across commuting days
+        self.income_normalization_value = float(
+            income_normalization_value
+        )
+
+        if self.income_normalization_value <= 0:
+            raise ValueError(
+                "Income normalization value must be positive."
+            )
+
+        # Urgency-generation mechanisms
+        self.urgency_types = (
+            "independent",
+            "temporal",
+            "correlated"
+        )
+
+        # Traffic demand levels
+        self.demand_levels = tuple(demand_levels)
+
+        # Observation dimensionality
+        self.total_size = (
+            self.num_routes          # Historical travel times
+            + 1                      # Daily urgency
+            + 1                      # Departure time
+            + 1                      # Income
+            + len(self.urgency_types) # Urgency mechanism
+            + 2                      # Monetary route prices
+            + len(self.demand_levels) # Traffic demand
+        )
+
+        super().__init__(
+            machine_agents_list,
+            human_agents_list
+        )
+
         self.historic_travel_times = []
 
-    def __call__(self, all_agents: List[Any]) -> Dict[str, Any]:
-        """Generate observations for all agents.
+        self.observations = self.reset_observation()
 
-        Args:
-            all_agents (List[Any]): List of all agents.
-        Returns:
-            Dict[str, Any]: A dictionary of observations keyed by agent IDs.
-        """
-
-        """for machine in self.machine_agents_list:
-            observation = np.zeros(self.simulation_params[kc.NUMBER_OF_PATHS], dtype=np.int32)
-
-            for agent in all_agents:
-                if (machine.id != agent.id and
-                    machine.origin == agent.origin and
-                    machine.destination == agent.destination and
-                    machine.start_time > agent.start_time):
-                    
-                    observation[agent.last_action] += 1
-
-            self.observations[str(machine.id)] = np.concatenate(
-                [
-                    np.array([machine.start_time], dtype=np.int32),  # Start time as scalar
-                    observation  # Vector of observations
-                ]
-            )"""
+    def __call__(
+        self,
+        all_agents: List[Any]
+    ) -> Dict[str, Any]:
 
         return self.observations
 
     def reset_observation(self) -> Dict[str, np.ndarray]:
-        """Reset observations to the initial state.
-
-        Returns:
-            obs (Dict[str, np.ndarray]): A dictionary of initial observations for all machine agents.
         """
-        # Initialize agent vectors as zero arrays
+        Initialize observations for all active machine agents.
+        """
+
         self.agent_vectors = {
-            agent: np.zeros(self.simulation_params[kc.NUMBER_OF_PATHS], dtype=np.int32)
-            for agent in self.machine_agents_list
-        }
-        
-        # Gather observations in a consistent format
-        obs = {
-            str(agent.id): np.concatenate(  # Combine start_time and vector into a single array
-                [
-                    #np.array([agent.start_time], dtype=np.int32),  # Start time as scalar
-                    self.agent_vectors[agent],  # Vector as array
-                    np.array([0], dtype=np.int32),  # Start time as scalar
-                ]
+            agent: np.zeros(
+                self.num_routes,
+                dtype=np.float32
             )
             for agent in self.machine_agents_list
         }
 
-        self.observations = obs
+        self.observations = {
+            str(agent.id): np.zeros(
+                self.total_size,
+                dtype=np.float32
+            )
+            for agent in self.machine_agents_list
+        }
 
-        return obs
+        return self.observations
 
     def observation_space(self) -> Dict[str, Box]:
         """
-        Define the observation space for each machine agent.
-
-        Returns:
-            Dict[str, Box]: A dictionary where keys are agent IDs and values are Gym spaces.
+        Define the observation space for every active agent.
         """
-
-        total_size = 3 + self.simulation_params[kc.NUMBER_OF_PATHS] # including urgency & start time
 
         return {
             str(agent.id): Box(
-                low=0,
+                low=0.0,
                 high=np.inf,
-                shape=(total_size,),  # Combined size for start_time and vector
-                dtype=np.int32
+                shape=(self.total_size,),
+                dtype=np.float32
             )
             for agent in self.machine_agents_list
         }
-    
-    def agent_observations(self, agent_id: str, all_agents: List[Any], historic_data: Dict) -> np.ndarray:
-        """Retrieve the observation for a specific agent.
 
-        Args:
-            agent_id (str): The ID of the agent.
-        Returns:
-            np.ndarray: The observation array for the specified agent.
+    def agent_observations(
+        self,
+        agent_id: str,
+        all_agents: List[Any],
+        historic_data,
+        price_route_0: float,
+        price_route_1: float,
+        demand_level: int
+    ) -> np.ndarray:
         """
-        for machine in self.machine_agents_list:
-            if machine.id == int(agent_id):
-                break
-        
-        #print("travel times list is: ", travel_times_list, len(travel_times_list), "\n\n")
-        if historic_data:
-            #episode_records = historic_data[-1] if historic_data else []
-            mean_tt_before = self.historic_means_before_for_agent_all_episodes(
-                agent_id=machine.id,
-                historic_data=historic_data,   # full history is OK
-                actions=(0,1,2),
-                k_closest_before = self.time_window
+        Generate an individual commuter's observation.
+        """
+
+        # Identify the corresponding machine agent
+        machine = next(
+            (
+                machine
+                for machine in self.machine_agents_list
+                if machine.id == int(agent_id)
+            ),
+            None
+        )
+
+        if machine is None:
+            raise ValueError(
+                f"Unknown active machine agent: {agent_id}"
             )
-            mean_tt_before = list(mean_tt_before.values())
-            mean_tt_before = np.array(mean_tt_before) / 100
+
+        # ----------------------------------------------------
+        # 1. Historical travel times
+        # ----------------------------------------------------
+
+        actions = tuple(range(self.num_routes))
+
+        if historic_data:
+
+            mean_tt_before = (
+                self.historic_means_before_for_agent_all_episodes(
+                    agent_id=machine.id,
+                    historic_data=historic_data,
+                    actions=actions,
+                    k_closest_before=self.time_window
+                )
+            )
+
+            mean_tt_before = np.array(
+                [
+                    mean_tt_before[action]
+                    for action in actions
+                ],
+                dtype=np.float32
+            ) / 100.0
+
         else:
-            mean_tt_before = [0.0, 0.0, 0.0]
 
-        ## If there are nan values -> transform them to zero
-        mean_tt_before = np.nan_to_num(mean_tt_before, nan=0.0)
+            mean_tt_before = np.zeros(
+                self.num_routes,
+                dtype=np.float32
+            )
 
-        #Normalize incomes over the highest agent's income        
-        richest_agent = max(self.machine_agents_list, key=lambda a: a.income)
+        # Replace missing historical travel times with zero
+        mean_tt_before = np.nan_to_num(
+            mean_tt_before,
+            nan=0.0
+        )
 
-        observation = np.concatenate((mean_tt_before, [machine.urgency], [machine.start_time/self.simulation_params[kc.SIMULATION_TIMESTEPS]], [machine.income/richest_agent.income]))
-        #observation = np.concatenate(([machine.start_time], observation, [machine.urgency]))
+        # ----------------------------------------------------
+        # 2. Individual daily urgency
+        # ----------------------------------------------------
+
+        urgency = np.array(
+            [machine.urgency],
+            dtype=np.float32
+        )
+
+        # ----------------------------------------------------
+        # 3. Normalized departure time
+        # ----------------------------------------------------
+
+        departure_time = np.array(
+            [
+                machine.start_time
+                / self.simulation_params[
+                    kc.SIMULATION_TIMESTEPS
+                ]
+            ],
+            dtype=np.float32
+        )
+
+        # ----------------------------------------------------
+        # 4. Normalized income
+        # ----------------------------------------------------
+
+        income = np.array(
+            [
+                machine.income
+                / self.income_normalization_value
+            ],
+            dtype=np.float32
+        )
+
+        # ----------------------------------------------------
+        # 5. One-hot encoded urgency-generation mechanism
+        # ----------------------------------------------------
+
+        urgency_type = getattr(
+            machine,
+            "urgency_type",
+            None
+        )
+
+        if urgency_type not in self.urgency_types:
+            raise ValueError(
+                f"Unknown urgency type: {urgency_type}. "
+                f"Agent: {agent_id}"
+            )
+
+        urgency_type_one_hot = np.zeros(
+            len(self.urgency_types),
+            dtype=np.float32
+        )
+
+        urgency_type_index = self.urgency_types.index(
+            urgency_type
+        )
+
+        urgency_type_one_hot[
+            urgency_type_index
+        ] = 1.0
+
+        # ----------------------------------------------------
+        # 6. Current monetary route prices
+        # ----------------------------------------------------
+
+        route_prices = np.array(
+            [
+                price_route_0,
+                price_route_1
+            ],
+            dtype=np.float32
+        )
+
+        # ----------------------------------------------------
+        # 7. One-hot encoded traffic demand
+        # ----------------------------------------------------
+
+        if demand_level not in self.demand_levels:
+            raise ValueError(
+                f"Unknown demand level: {demand_level}"
+            )
+
+        demand_one_hot = np.zeros(
+            len(self.demand_levels),
+            dtype=np.float32
+        )
+
+        demand_index = self.demand_levels.index(
+            demand_level
+        )
+
+        demand_one_hot[demand_index] = 1.0
+
+        # ----------------------------------------------------
+        # Construct the complete observation
+        # ----------------------------------------------------
+
+        observation = np.concatenate(
+            (
+                mean_tt_before,
+                urgency,
+                departure_time,
+                income,
+                urgency_type_one_hot,
+                route_prices,
+                demand_one_hot
+            )
+        ).astype(np.float32)
+
+        # Validate observation dimensionality
+        if observation.shape != (self.total_size,):
+
+            raise ValueError(
+                f"Unexpected observation shape: "
+                f"{observation.shape}. "
+                f"Expected: ({self.total_size},)"
+            )
+
+        if not np.all(np.isfinite(observation)):
+
+            raise ValueError(
+                f"Non-finite observation for agent {agent_id}"
+            )
 
         self.observations[str(machine.id)] = observation
-        
+
         return observation
 
     def historic_means_before_for_agent_all_episodes(
@@ -442,117 +602,155 @@ class PreviousAvgTTperRoute(Observations):
         fill_value=np.nan,
         k_closest_before=20,
     ):
+        """
+        Calculate historical average travel times across
+        routes using the closest earlier departures from
+        previous commuting days.
+        """
+
         if not historic_data:
-            return []
 
-        # If someone passes a single iteration as list[dict], wrap it
-        if isinstance(historic_data, list) and historic_data and isinstance(historic_data[0], dict):
-            historic_data = [historic_data]
-
-        stats_list = []
-
-        total_sum_tt = {a: 0.0 for a in actions}
-        total_cnt_tt = {a: 0 for a in actions}
-
-        for idx, records in enumerate(historic_data):
-            if not records:
-                stats_list.append(None)
-                continue
-
-            agent_recs = [
-                r for r in records
-                if isinstance(r, dict) and r.get(id_key) == agent_id
-            ]
-            if not agent_recs:
-                stats_list.append(None)
-                continue
-
-            def safe_time(r):
-                t = r.get(time_key)
-                try:
-                    return float(t) if t is not None else np.inf
-                except (TypeError, ValueError):
-                    return np.inf
-
-            agent_rec = min(agent_recs, key=safe_time)
-            try:
-                agent_t = float(agent_rec.get(time_key))
-            except (TypeError, ValueError):
-                stats_list.append(None)
-                continue
-
-            # --- collect valid earlier departures ---
-            earlier = []
-            for r in records:
-                if not isinstance(r, dict):
-                    continue
-
-                t = r.get(time_key)
-                a = r.get(action_key)
-                tt = r.get(tt_key)
-                rid = r.get(id_key)
-
-                if t is None or tt is None or rid is None:
-                    continue
-
-                try:
-                    t = float(t)
-                    tt = float(tt)
-                except (TypeError, ValueError):
-                    continue
-
-                if t < agent_t and a in actions:
-                    earlier.append((t, a, tt, rid))
-
-            # pick k closest earlier
-            if k_closest_before is not None:
-                earlier.sort(key=lambda x: x[0], reverse=True)
-                earlier = earlier[:k_closest_before]
-
-            # compute stats
-            sum_tt = {a: 0.0 for a in actions}
-            cnt_tt = {a: 0 for a in actions}
-            selected_agent_ids = []
-
-            for t, a, tt, rid in earlier:
-                sum_tt[a] += tt
-                cnt_tt[a] += 1
-                selected_agent_ids.append(rid)
-
-            mean_tt_before = {
-                a: (sum_tt[a] / cnt_tt[a]) if cnt_tt[a] > 0 else fill_value
-                for a in actions
+            return {
+                action: fill_value
+                for action in actions
             }
 
-            for a in actions:
-                total_sum_tt[a] += sum_tt[a]
-                total_cnt_tt[a] += cnt_tt[a]
+        # Support a single commuting day as input
+        if (
+            isinstance(historic_data, list)
+            and historic_data
+            and isinstance(historic_data[0], dict)
+        ):
 
-            stats_list.append({
-                "index": idx,
-                "agent_start_time": agent_t,
-                "counts_before": dict(cnt_tt),
-                "mean_tt_before": mean_tt_before,
-                "k_closest_before": k_closest_before,
-                "selected_agent_ids": selected_agent_ids, 
-            })
+            historic_data = [historic_data]
 
-        overall_mean_tt_before = {
-            a: (total_sum_tt[a] / total_cnt_tt[a]) if total_cnt_tt[a] > 0 else fill_value
-            for a in actions
+        total_sum_tt = {
+            action: 0.0
+            for action in actions
         }
-        overall_counts_before = dict(total_cnt_tt)
 
-        for entry in stats_list:
-            if entry is None:
+        total_cnt_tt = {
+            action: 0
+            for action in actions
+        }
+
+        for records in historic_data:
+
+            if not records:
                 continue
-            entry["overall_counts_before"] = overall_counts_before
-            entry["overall_mean_tt_before"] = overall_mean_tt_before
 
-        return entry["overall_mean_tt_before"]
+            # Find this commuter's historical trip
+            agent_recs = [
+                record
+                for record in records
+                if (
+                    isinstance(record, dict)
+                    and record.get(id_key) == agent_id
+                )
+            ]
 
+            # Under variable demand, the commuter
+            # may not have participated on this day.
+            if not agent_recs:
+                continue
 
+            def safe_time(record):
 
+                t = record.get(time_key)
+
+                try:
+
+                    value = float(t)
+
+                    if np.isfinite(value):
+                        return value
+
+                    return np.inf
+
+                except (TypeError, ValueError):
+
+                    return np.inf
+
+            agent_rec = min(
+                agent_recs,
+                key=safe_time
+            )
+
+            agent_t = safe_time(agent_rec)
+
+            if not np.isfinite(agent_t):
+                continue
+
+            # Collect valid earlier departures
+            earlier = []
+
+            for record in records:
+
+                if not isinstance(record, dict):
+                    continue
+
+                t = record.get(time_key)
+                action = record.get(action_key)
+                tt = record.get(tt_key)
+                rid = record.get(id_key)
+
+                if (
+                    t is None
+                    or tt is None
+                    or rid is None
+                ):
+                    continue
+
+                try:
+
+                    t = float(t)
+                    tt = float(tt)
+
+                except (TypeError, ValueError):
+
+                    continue
+
+                if (
+                    not np.isfinite(t)
+                    or not np.isfinite(tt)
+                ):
+                    continue
+
+                if t < agent_t and action in actions:
+
+                    earlier.append(
+                        (t, action, tt, rid)
+                    )
+
+            # Select the closest earlier departures
+            if k_closest_before is not None:
+
+                earlier.sort(
+                    key=lambda x: x[0],
+                    reverse=True
+                )
+
+                earlier = earlier[:k_closest_before]
+
+            # Accumulate route-specific travel times
+            for t, action, tt, rid in earlier:
+
+                total_sum_tt[action] += tt
+                total_cnt_tt[action] += 1
+
+        # Calculate pooled historical travel times
+        overall_mean_tt_before = {
+            action: (
+                total_sum_tt[action]
+                / total_cnt_tt[action]
+                if total_cnt_tt[action] > 0
+                else fill_value
+            )
+            for action in actions
+        }
+
+        return overall_mean_tt_before
+    
 
 class PreviousAgentStartPlusStartTimeDetectorData(Observations):
     """Observes the number of agents with the same origin-destination and start time within a threshold

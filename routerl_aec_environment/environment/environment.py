@@ -34,6 +34,14 @@ logger = logging.getLogger()
 logger.setLevel(logging.WARNING)
 
 
+DEMAND_CONFIG = {
+    200: {"price_route_0": 2, "price_route_1": 0.3},
+    250: {"price_route_0": 2, "price_route_1": 0.3},
+    300: {"price_route_0": 2, "price_route_1": 0.3},
+    350: {"price_route_0": 2, "price_route_1": 0.3},
+    400: {"price_route_0": 2, "price_route_1": 0.3},
+}
+
 class TrafficEnvironment(AECEnv):
     """
     A PettingZoo AECEnv interface for optimal route choice using SUMO simulator. 
@@ -365,6 +373,13 @@ class TrafficEnvironment(AECEnv):
         self.recorder = None
         self.historic_data = []
 
+        # Completed-day reward snapshot for MAPPO
+        self.completed_day_rewards = {}
+        self.completed_day_index = -1
+        self.completed_day_demand = None
+
+        self._pending_episode_cleanup = False
+
         if second_sumo == False:
             self.recorder = Recorder(self.plotter_params)
         self.simulator = SumoSimulator(self.simulation_params, self.path_gen_params, seed, not create_agents, save_detectors_info, randomize_sumo_seed)
@@ -377,6 +392,77 @@ class TrafficEnvironment(AECEnv):
         # Urgency distribution
         self.urgency_distribution = np.random.geometric(0.3, size=len(self.all_agents))
         self.urgency_distribution = np.clip(self.urgency_distribution, 1, 10) / 10 # restrict to 1–10
+
+        # Urgency regime configuration
+        self.all_agents_high_urgency = False
+        self.all_agents_low_urgency = False
+        self.all_agents_same_urgency = False
+        self.all_agents_temporal_urgency = False
+        self.testing_urgency = False
+
+        self.temporal_urgencies = {}
+
+        # Permanent commuter population
+        self.agent_pool = list(self.all_agents)
+
+        # Income normalization based on the permanent population
+        self.income_normalization_value = max(
+            agent.income for agent in self.agent_pool
+        )
+
+        if self.income_normalization_value <= 0:
+            self.income_normalization_value = 1.0
+
+        # Demand configuration
+        self.demand_mode = self.environment_params.get(
+            "demand_mode", "fixed"
+        )
+
+        self.demand_levels = self.environment_params.get(
+            "demand_levels", [200, 250, 300, 350, 400]
+        )
+
+        self.fixed_demand = self.agent_params[kc.NUM_AGENTS]
+
+        # Validate demand configuration
+        if self.demand_mode not in ("fixed", "variable"):
+            raise ValueError("Invalid demand mode")
+
+        if self.demand_mode == "fixed":
+            required_agents = self.fixed_demand
+
+        else:
+            if not self.demand_levels or any(
+                level not in DEMAND_CONFIG
+                for level in self.demand_levels
+            ):
+                raise ValueError("Invalid variable demand levels")
+
+            required_agents = max(self.demand_levels)
+
+        # Validate population size
+        if len(self.agent_pool) < required_agents:
+            raise ValueError(
+                f"Agent pool must contain at least "
+                f"{required_agents} agents"
+            )
+
+        if (
+            self.demand_mode == "fixed"
+            and len(self.agent_pool) != self.fixed_demand
+        ):
+            raise ValueError(
+                "Agent pool size must equal fixed demand"
+            )
+
+        # Initialize daily demand and prices
+        self.current_demand_level = len(self.agent_pool)
+        self.current_price_route_0 = None
+        self.current_price_route_1 = None
+        self.current_route_prices = None
+
+        if self.demand_mode == "fixed" or not self.human_agents:
+            self._update_daily_demand()
 
         self.marginal_cost_machine_agents_flag() # Initialize marginal cost flag
         self.monetary_pricing_flag() # Initialize monetary pricing flag
@@ -522,14 +608,59 @@ class TrafficEnvironment(AECEnv):
                 # Calculate the rewards
                 self._assign_rewards()
 
-                # The episode ends when we complete episode_length days
-                self.truncations = {agent: not (self.day % self.number_of_days) for agent in self.agents}
-                self.terminations = {agent: not (self.day % self.number_of_days) for agent in self.agents}
-                self.infos = {agent: {} for agent in self.agents}
 
+                # Preserve the rewards of the completed commuting day
+                completed_agents = list(self.agents)
+
+                self.completed_day_rewards = {
+                    agent_id: float(self.rewards[agent_id])
+                    for agent_id in completed_agents
+                }
+
+                self.completed_day_index = self.day
+                self.completed_day_demand = self.current_demand_level
+
+                end_of_episode = (
+                    self.day % self.number_of_days == 0
+                )
+
+                # The episode ends when we complete episode_length days
+                self.truncations = {
+                    agent: end_of_episode
+                    for agent in self.agents
+                }
+
+                self.terminations = {
+                    agent: False
+                    for agent in self.agents
+                }
+
+                self.infos = {
+                    agent: {}
+                    for agent in self.agents
+                }
+                
                 self.observations = self.observation_obj(self.all_agents)
 
-                self._reset_episode()
+                if end_of_episode:
+                
+                    # Do NOT select the next day's population yet.
+                    # Preserve the current agents and their final rewards.
+                    self._pending_episode_cleanup = True
+
+                    # Revisit the completed agents so PettingZoo can
+                    # return final rewards and truncation flags.
+                    self._agent_selector = agent_selector(self.agents)
+                    self.agent_selection = self._agent_selector.next()
+
+                    """print(
+                        f"Episode finished on Day {self.day}. "
+                        f"Waiting for terminal agents to be processed."
+                    )"""
+
+                else:
+                    # Continue to the next commuting day
+                    self._reset_episode()
             else:
                 # no rewards are allocated until all players give an action
                 self._clear_rewards()
@@ -587,10 +718,20 @@ class TrafficEnvironment(AECEnv):
         params = self.agent_params[kc.MACHINE_PARAMETERS]
         observation_type = params[kc.OBSERVATION_TYPE]
 
-        self._assign_urgency_level_to_an_agent(machine)
+        #self._assign_urgency_level_to_an_agent(machine)
 
-        if observation_type == kc.PREVIOUS_AGENTS_PLUS_START_TIME_MARGINAL_COST or observation_type == kc.PREVIOUS_AVERAGE_TT_PER_ROUTE:
+        if observation_type == kc.PREVIOUS_AGENTS_PLUS_START_TIME_MARGINAL_COST:
             return self.observation_obj.agent_observations(agent, self.all_agents, self.historic_data)
+
+        if observation_type == kc.PREVIOUS_AVERAGE_TT_PER_ROUTE:
+            return self.observation_obj.agent_observations(
+                agent,
+                self.all_agents,
+                self.historic_data,
+                price_route_0=self.current_price_route_0,
+                price_route_1=self.current_price_route_1,
+                demand_level=self.current_demand_level,
+            )
         
         return self.observation_obj.agent_observations(agent, self.all_agents)
 
@@ -598,67 +739,111 @@ class TrafficEnvironment(AECEnv):
     ### Mutation function ###
     #########################
 
-    def mutation(self, disable_human_learning: bool = True, mutation_start_percentile: int = 25) -> None:
-        """Perform mutation by converting selected human agents into machine agents.
-
-        This method identifies a subset of human agents that start after the 25th percentile of start times of
-        other vehicles, removes a specified number of these agents, and replaces them with machine agents.
-
-        Args:
-            disable_human_learning (bool, optional): Boolean flag to disable human agents.
-            
-        Returns:
-            None
-            
-        Raises:
-            ValueError: If there are insufficient human agents available for mutation.
-        """
+    def mutation(
+        self,
+        disable_human_learning: bool = True,
+        mutation_start_percentile: int = 25
+    ) -> None:
 
         logging.info("Mutation is about to happen!\n")
-        logging.info("There were %s human agents.\n", len(self.human_agents))
 
-        # Mutate to a human that starts after the 25% of the rest of the vehicles
-        start_times = [human.start_time for human in self.human_agents]
-        percentile = np.percentile(start_times, mutation_start_percentile)
+        # Restore the full commuter population before mutation
+        self.all_agents = list(self.agent_pool)
 
-        filtered_human_agents = [human for human in self.human_agents if human.start_time >= percentile]
-        #filtered_human_agents = [human for human in self.human_agents]
+        self.machine_agents = [
+            agent for agent in self.all_agents
+            if agent.kind == kc.TYPE_MACHINE
+        ]
 
-        number_of_machines_to_be_added = self.agent_params[kc.NEW_MACHINES_AFTER_MUTATION]
-        random_humans_deleted = []
+        self.human_agents = [
+            agent for agent in self.all_agents
+            if agent.kind == kc.TYPE_HUMAN
+        ]
+
+        logging.info(
+            "There were %s human agents.\n",
+            len(self.human_agents)
+        )
+
+        # Identify eligible human agents
+        start_times = [
+            human.start_time for human in self.human_agents
+        ]
+
+        percentile = np.percentile(
+            start_times,
+            mutation_start_percentile
+        )
+
+        filtered_human_agents = [
+            human for human in self.human_agents
+            if human.start_time >= percentile
+        ]
+
+        number_of_machines_to_be_added = self.agent_params[
+            kc.NEW_MACHINES_AFTER_MUTATION
+        ]
 
         if len(filtered_human_agents) < number_of_machines_to_be_added:
             raise ValueError(
-                f"Insufficient human agents for mutation. Required: {number_of_machines_to_be_added}, "
+                f"Insufficient human agents for mutation. "
+                f"Required: {number_of_machines_to_be_added}, "
                 f"Available: {len(filtered_human_agents)}.\n"
-                f"Decrease the number of machines to be added after the mutation.\n"
+                f"Decrease the number of machines to be added "
+                f"after the mutation."
             )
 
-        for _ in range(0, number_of_machines_to_be_added):
+        # Convert human agents into machine agents
+        for _ in range(number_of_machines_to_be_added):
+
             random_human = random.choice(filtered_human_agents)
 
             self.human_agents.remove(random_human)
             filtered_human_agents.remove(random_human)
 
-            random_humans_deleted.append(random_human)
-            self.machine_agents.append(MachineAgent(random_human.id,
-                                                    random_human.start_time,
-                                                    random_human.origin,
-                                                    random_human.destination,
-                                                    random_human.income,
-                                                    self.agent_params[kc.MACHINE_PARAMETERS],
-                                                    self.action_space_size))
-            self.possible_agents.append(str(random_human.id))
+            self.machine_agents.append(
+                MachineAgent(
+                    random_human.id,
+                    random_human.start_time,
+                    random_human.origin,
+                    random_human.destination,
+                    random_human.income,
+                    self.agent_params[kc.MACHINE_PARAMETERS],
+                    self.action_space_size
+                )
+            )
 
-        self.n_agents = len(self.possible_agents)
-        self.all_agents = self.machine_agents + self.human_agents
-        self.marginal_cost_machine_agents_flag() # Initialize marginal cost flag
+        # Update the full population after mutation
+        self.all_agents = (
+            self.machine_agents + self.human_agents
+        )
+
+        # Update the permanent commuter population
+        self.agent_pool = list(self.all_agents)
+
+        # Initialize pricing and marginal cost flags
+        self.marginal_cost_machine_agents_flag()
         self.monetary_pricing_flag()
 
-        if disable_human_learning:  self.human_learning = False
+        if disable_human_learning:
+            self.human_learning = False
 
-        logging.info(f"Now there are {len(self.human_agents)} human agents.")
+        logging.info(
+            "Now there are %s human agents.",
+            len(self.human_agents)
+        )
 
+        # Sample the first day's demand and monetary prices
+        self._update_daily_demand()
+
+        # Assign departure times to active machine agents
+        for machine in self.machine_agents:
+            self._assign_start_time_to_an_agent(machine)
+
+        # Generate urgency levels for the first commuting day
+        self._prepare_urgency_for_day()
+
+        # Initialize active machine agents and their spaces
         self._initialize_machine_agents()
 
 
@@ -828,42 +1013,307 @@ class TrafficEnvironment(AECEnv):
         if len(self.historic_data) > MAX_LEN:
             del self.historic_data[:10]
 
+        travel_time_by_id = {
+            int(record["id"]): float(record["travel_time"])
+            for record in self.travel_times_list
+        }
+
+        for agent in self.all_agents:
+            if agent.id in travel_time_by_id:
+                agent.reward = -travel_time_by_id[agent.id]
+
+        # Update daily demand and monetary route prices
+        self._update_daily_demand()
 
         """Change the start times of the vehicles"""
         for machine in self.machine_agents:
             self._assign_start_time_to_an_agent(machine)
 
+        # Prepare daily urgency
+        self._prepare_urgency_for_day()
+
         machine_by_id = {str(machine.id): machine for machine in self.machine_agents}
 
-        self.possible_agents = sorted(
+        """self.possible_agents = sorted(
             self.possible_agents,
             key=lambda agent_id: machine_by_id[agent_id].start_time
+        )"""
+        sorted_machines = sorted(
+            self.machine_agents,
+            key=lambda machine: machine.start_time
         )
+
+        self.possible_agents = [
+            str(machine.id) for machine in sorted_machines
+        ]
+
+        self.n_agents = len(self.possible_agents)
+
+         # Update agent-name mapping
+        self.agent_name_mapping = {
+            agent_id: i
+            for i, agent_id in enumerate(self.possible_agents)
+        }
+
+        self._action_spaces = {
+            agent_id: Discrete(
+                self.simulation_params[kc.NUMBER_OF_PATHS]
+            )
+            for agent_id in self.possible_agents
+        }
+
+        self.action_spaces = self._action_spaces
+
+        # Rebuild observation function and spaces
+        if self.possible_agents:
+            self.observation_obj = self.get_observation_function()
+            self._observation_spaces = (
+                self.observation_obj.observation_space()
+            )
+
+            self.observations = (
+                self.observation_obj.reset_observation()
+            )
+        else:
+            self._observation_spaces = {}
+            self.observations = {}
+
 
         if self.possible_agents:
             self._agent_selector = agent_selector(self.possible_agents)
             self.agent_selection = self._agent_selector.next()
+
+
+        # Synchronize PettingZoo state on continuing days
+        if self.day % self.number_of_days != 0:
+            self.agents = copy(self.possible_agents)
+
+            self.terminations = {
+                a: False for a in self.possible_agents
+            }
+            self.truncations = {
+                a: False for a in self.possible_agents
+            }
+
+            for a in self.possible_agents:
+                self.rewards.setdefault(a, 0.0)
+                self._cumulative_rewards.setdefault(a, 0.0)
+                self.infos.setdefault(a, {})
 
         self.agents = copy(self.possible_agents)
 
         self.travel_times_list = []
         self.episode_actions = dict()
 
+    def _prepare_urgency_for_day(self) -> None:
+        """
+        Sample the urgency-generation process and assign
+        urgency levels at the beginning of each commuting day.
+        """
+
+        # Temporally dependent evaluation regime
+        if self.all_agents_temporal_urgency:
+
+            for agent in self.agent_pool:
+
+                agent_id = str(agent.id)
+                previous = self.temporal_urgencies.get(agent_id)
+
+                if previous is None:
+                    new_urgency = np.random.randint(1, 11) / 10
+
+                else:
+                    change = np.random.choice([-1, 1])
+
+                    previous_level = int(round(previous * 10))
+
+                    new_level = np.clip(
+                        previous_level + change, 1, 10
+                    )
+
+                    new_urgency = new_level / 10
+
+                self.temporal_urgencies[agent_id] = float(new_urgency)
+
+                agent.urgency = float(new_urgency)
+                agent.urgency_type = "temporal"
+
+            return
+
+        # Common urgency for the correlated evaluation regime
+        self.same_urgency_value = float(
+            np.random.randint(1, 11) / 10
+        )
+
+        # Random probability of correlated urgency
+        self._p_correlated = np.random.uniform(0.0, 1.0)
+
+        # Random probability of temporally dependent urgency
+        self._p_temporal = np.random.uniform(
+            0.0,
+            1.0 - self._p_correlated
+        )
+
+        # Remaining probability of independent urgency
+        self._p_independent = (
+            1.0
+            - self._p_correlated
+            - self._p_temporal
+        )
+
+        # Common urgency for the correlated group
+        self._common_daily_urgency = np.random.choice(
+            np.arange(1, 11) / 10
+        )
+
+        # Daily temporal transition rule
+        self._temporal_rule = np.random.choice(
+            ["same", "increase", "decrease"]
+        )
+
+        # Assign urgency to participating commuters
+        for machine in self.machine_agents:
+
+            if self.all_agents_high_urgency:
+
+                machine.urgency = np.max(
+                    self.urgency_distribution
+                )
+                machine.urgency_type = "correlated"
+
+            elif self.all_agents_low_urgency:
+
+                machine.urgency = np.min(
+                    self.urgency_distribution
+                )
+                machine.urgency_type = "correlated"
+
+            elif self.all_agents_same_urgency:
+
+                machine.urgency = self.same_urgency_value
+                machine.urgency_type = "correlated"
+
+            elif self.testing_urgency:
+
+                machine.urgency = np.random.choice(
+                    self.urgency_distribution
+                )
+                machine.urgency_type = "independent"
+
+            else:
+
+                self._assign_urgency_level_to_an_agent(machine)
+    
+
+    def _update_daily_demand(self):
+
+        # 1. Select the number of agents depending on demand mode
+        if self.demand_mode == "fixed":
+            num_agents = self.fixed_demand
+
+        elif self.demand_mode == "variable":
+            num_agents = random.choice(self.demand_levels)
+
+        else:
+            raise ValueError(
+                f"Unknown demand mode: {self.demand_mode}"
+            )
+
+        # 2. Store current demand level
+        self.current_demand_level = num_agents
+
+        # 3. Set centrally defined monetary route prices
+        if self.demand_mode == "fixed":
+
+            # Use prices specified in env_params
+            self.current_price_route_0 = float(
+                self.environment_params[
+                    kc.CENTRALLY_DEFINED_PRICE_ROUTE_0
+                ]
+            )
+
+            self.current_price_route_1 = float(
+                self.environment_params[
+                    kc.CENTRALLY_DEFINED_PRICE_ROUTE_1
+                ]
+            )
+
+        else:
+
+            # Use prices corresponding to current demand level
+            config = DEMAND_CONFIG[num_agents]
+
+            self.current_price_route_0 = float(
+                config["price_route_0"]
+            )
+            self.current_price_route_1 = float(
+                config["price_route_1"]
+            )
+
+        # Store monetary prices for all routes
+        self.current_route_prices = {
+            0: self.current_price_route_0,
+            1: self.current_price_route_1,
+            2: 0.0,
+        }
+
+        # 4. Select the active population for the day
+        if self.demand_mode == "fixed":
+
+            # Keep the same agents every day
+            self.all_agents = list(self.agent_pool)
+
+        else:
+
+            # Randomly select agents from the full population
+            self.all_agents = random.sample(
+                self.agent_pool,
+                num_agents
+            )
+
+        # 5. Update machine and human agent lists
+        self.machine_agents = [
+            agent for agent in self.all_agents
+            if agent.kind == kc.TYPE_MACHINE
+        ]
+
+        self.human_agents = [
+            agent for agent in self.all_agents
+            if agent.kind == kc.TYPE_HUMAN
+        ]
+
+        # 6. Print daily configuration (optional)
+        """print(
+            f"Day {self.day}: "
+            f"Mode={self.demand_mode}, "
+            f"Demand={self.current_demand_level}, "
+            f"Route prices={self.current_route_prices}"
+        )"""
+
 
     def _assign_rewards(self) -> None:
 
         for agent in self.all_agents:
+
             if agent.kind == 'Human':
-                reward = agent.get_reward(self.travel_times_list)
+                reward = agent.get_reward(
+                    self.travel_times_list
+                )
+
             else:
-                reward = agent.get_reward(self.travel_times_list, group_vicinity=self.agent_params[kc.MACHINE_PARAMETERS][kc.GROUP_VICINITY])
+                reward = agent.get_reward(
+                    self.travel_times_list,
+                    group_vicinity=self.agent_params[
+                        kc.MACHINE_PARAMETERS
+                    ][kc.GROUP_VICINITY],
+                    route_prices=self.current_route_prices
+                )
 
             # Add the reward in the travel_times_list
             for agent_entry in self.travel_times_list:
                 if agent.id == agent_entry[kc.AGENT_ID]:
-                    self.travel_times_list.remove(agent_entry)
                     agent_entry[kc.REWARD] = reward
-                    self.travel_times_list.append(agent_entry)
+                    break
 
             # Save machine's rewards based on PettingZoo standards
             if agent.kind == 'AV':
@@ -871,11 +1321,73 @@ class TrafficEnvironment(AECEnv):
 
             # Human learning
             elif self.human_learning:
-                agent.learn(agent.last_action, self.travel_times_list)
+                agent.learn(
+                    agent.last_action,
+                    self.travel_times_list
+                )
 
     def _assign_urgency_level_to_an_agent(self, machine) -> None:
 
-        machine.urgency = np.random.choice(self.urgency_distribution)
+        previous_urgency = getattr(machine, "urgency", None)
+
+        mechanism = np.random.choice(
+            ["independent", "correlated", "temporal"],
+            p=[
+                self._p_independent,
+                self._p_correlated,
+                self._p_temporal,
+            ],
+        )
+
+        machine.urgency_type = str(mechanism)
+
+        # 1. Independent urgency
+        if mechanism == "independent":
+
+            machine.urgency = np.random.choice(
+                self.urgency_distribution
+            )
+
+        # 2. Population-correlated urgency
+        elif mechanism == "correlated":
+
+            machine.urgency = self._common_daily_urgency
+
+        # 3. Temporally dependent urgency
+        elif mechanism == "temporal":
+
+            if previous_urgency is None:
+
+                machine.urgency = np.random.choice(
+                    self.urgency_distribution
+                )
+                return
+
+            levels = np.sort(
+                np.unique(
+                    np.asarray(self.urgency_distribution)
+                )
+            )
+
+            idx = np.argmin(
+                np.abs(levels - previous_urgency)
+            )
+
+            if self._temporal_rule == "same":
+
+                machine.urgency = previous_urgency
+
+            elif self._temporal_rule == "increase":
+
+                machine.urgency = levels[
+                    min(idx + 1, len(levels) - 1)
+                ]
+
+            elif self._temporal_rule == "decrease":
+
+                machine.urgency = levels[
+                    max(idx - 1, 0)
+                ]
 
     def _assign_start_time_to_an_agent(self, machine) -> None:
         
@@ -1103,12 +1615,15 @@ class TrafficEnvironment(AECEnv):
                                                    self.agent_params,
                                                    self.environment_params[kc.OBSERVATIONS_TIME_WINDOW])
         elif observation_type == kc.PREVIOUS_AVERAGE_TT_PER_ROUTE:
-            return PreviousAvgTTperRoute(self.machine_agents,
-                                                   self.human_agents,
-                                                   self.simulation_params,
-                                                   self.agent_params,
-                                                   self.environment_params[kc.OBSERVATIONS_TIME_WINDOW])
-       
+            return PreviousAvgTTperRoute(
+                self.machine_agents,
+                self.human_agents,
+                self.simulation_params,
+                self.agent_params,
+                self.environment_params[kc.OBSERVATIONS_TIME_WINDOW],
+                income_normalization_value=self.income_normalization_value,
+                demand_levels=self.demand_levels
+            )
         elif observation_type == kc.PREVIOUS_AGENTS:
             return PreviousAgentStart(self.machine_agents,
                                       self.human_agents,

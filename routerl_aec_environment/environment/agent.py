@@ -475,7 +475,12 @@ class MachineAgent(BaseAgent):
         return total_impact
 
 
-    def get_reward(self, observation: list[dict], group_vicinity: bool = False) -> float:
+    def get_reward(
+        self,
+        observation: list[dict],
+        group_vicinity: bool = False,
+        route_prices=None
+    ) -> float:        
         """This method calculated the reward of each individual agent, based on the travel time of the agent,
         the group of agents, the other agents, and all agents, weighted according to the agent's behavior.
 
@@ -516,7 +521,10 @@ class MachineAgent(BaseAgent):
         agent_reward  = a * own_tt + b * group_tt + c * others_tt + d * all_tt
 
         if self.monetary_pricing:
-            route_fee = self._calculate_monetary_reward(observation)
+            route_fee = self._calculate_monetary_reward(
+                observation,
+                route_prices=route_prices
+            )
             route_length = self._compute_routes_length(observation)
             route_length_km = route_length / 1000
             daily_income = self.income / 30 # If we assume that each month has 30 days
@@ -530,7 +538,7 @@ class MachineAgent(BaseAgent):
 
             #print("component 1", component1, "component 2", component2, "component 3", component3, "\n\n")
             #agent_reward = self.w1 * component1  + self.w2 * component2 #* component3 #+ self.w3 * self.urgency
-            agent_reward = self.w1 * route_fee + self.w2 * travel_times_norm * self.urgency * (daily_income / 8) + self.w3 * route_length_km * fuel_fee
+            agent_reward = self.w1 * route_fee + self.w2 * travel_times_norm * self.urgency * (daily_income / 8)#+ self.w3 * route_length_km * fuel_fee
 
         if self.marginal_calculation:
             total_impact = self.include_impact_in_reward()
@@ -542,18 +550,45 @@ class MachineAgent(BaseAgent):
 
         return agent_reward
 
-    def _calculate_monetary_reward(self, observation) -> tuple:
-        agent_info = next((entry for entry in observation if entry["id"] == self.id), None)
+    def _calculate_monetary_reward(
+        self,
+        observation,
+        route_prices=None
+    ) -> float:
 
-        if agent_info['action'] == np.int64(0):
-            route_fee = self.route_0_fee
-        if agent_info['action'] == np.int64(1):
-            print("route 1 fee is: ", agent_info['action'], self.route_1_fee)
-            route_fee = self.route_1_fee
+        agent_info = next(
+            (
+                entry for entry in observation
+                if entry["id"] == self.id
+            ),
+            None
+        )
+
+        if agent_info is None:
+            raise ValueError(
+                f"No trip record found for agent {self.id}"
+            )
+
+        selected_route = int(agent_info["action"])
+
+        # Use daily monetary route prices when provided
+        if route_prices is not None:
+
+            route_fee = route_prices[selected_route]
+
+        # Otherwise, use fixed monetary route prices
         else:
-            route_fee = 0
 
-        return route_fee
+            if selected_route == 0:
+                route_fee = self.route_0_fee
+
+            elif selected_route == 1:
+                route_fee = self.route_1_fee
+
+            else:
+                route_fee = 0.0
+
+        return float(route_fee)
     
     def _compute_routes_length(self, observation):
         agent_info = next((entry for entry in observation if entry["id"] == self.id), None)
