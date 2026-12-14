@@ -1,6 +1,6 @@
 """Urgency-based Karma bidding with fixed or variable daily demand.
 
-The original urgency thresholds and deterministic bidding rule are preserved.
+The urgency thresholds include their lower boundaries in the deterministic bidding rule.
 TrafficEnvironment controls the daily demand, live route prices, participating
 commuters, and Karma redistribution. No agent learning takes place.
 """
@@ -39,7 +39,7 @@ LOW_URGENCY_THRESHOLD = 0.3
 
 ORIGINS = ["E0"]
 DESTINATIONS = ["E17.600"]
-CUSTOM_NETWORK_FOLDER = "../../network_analysis/network_base"
+CUSTOM_NETWORK_FOLDER = "network_analysis/network_base"
 SAVE_EVERY = 5
 
 
@@ -65,10 +65,10 @@ def get_daily_route_prices(env):
 
 
 def choose_karma_bid(karma_balance, urgency, nvec, route_prices, action_mask=None):
-    """Use the original strict urgency thresholds and current route prices.
+    """Use inclusive lower urgency thresholds and current route prices.
 
-    High urgency: bid the price of route 0 if affordable.
-    Medium urgency: bid the price of route 1 if affordable.
+    High urgency (>= 0.7): bid the price of route 0 if affordable.
+    Medium urgency (0.3 <= urgency < 0.7): bid the price of route 1 if affordable.
     Otherwise: all-zero bid. No fallback from high to medium urgency,
     and no extra random zero-bidding probability.
     """
@@ -86,9 +86,9 @@ def choose_karma_bid(karma_balance, urgency, nvec, route_prices, action_mask=Non
     if np.any(np.asarray((p0, p1, p2)) >= nvec):
         raise ValueError(f"Daily prices {route_prices} exceed bid bounds {(nvec - 1).tolist()}")
 
-    if urgency > HIGH_URGENCY_THRESHOLD and balance >= p0:
+    if urgency >= HIGH_URGENCY_THRESHOLD and balance >= p0:
         bids = [p0, 0, 0]
-    elif LOW_URGENCY_THRESHOLD < urgency < HIGH_URGENCY_THRESHOLD and balance >= p1:
+    elif LOW_URGENCY_THRESHOLD <= urgency < HIGH_URGENCY_THRESHOLD and balance >= p1:
         bids = [0, p1, 0]
     else:
         bids = [0, 0, 0]
@@ -200,9 +200,9 @@ def main(seed):
     else:
         tag = f"{FIXED_DEMAND}_agents_" + "_".join(map(str, fixed_prices))
     tag = f"karma_urgency_rule_{tag}_seed_{seed}"
-    records_folder = f"training_records_{tag}"
-    plots_folder = f"plots_{tag}"
-    log_path = f"daily_demand_{tag}.csv"
+    records_folder = f"/scratch/tmp/training_records_{tag}"
+    plots_folder = f"/scratch/tmp/plots_{tag}"
+    log_path = f"/scratch/tmp/daily_demand_{tag}.csv"
 
     env_params = {
         "agent_parameters": {
